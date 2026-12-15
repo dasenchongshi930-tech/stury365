@@ -107,6 +107,12 @@
         </div>
 
         <div>
+          <label class="field-label" for="fallbackInput">バックアップモデル名（混雑時に自動で切り替え・空欄なら切り替えなし）</label>
+          <input type="text" id="fallbackInput" placeholder="gemini-3.1-flash-lite" />
+          <div class="hint-text">※メインのモデルが混雑していて数回やり直しても繋がらないときだけ、このモデルで1回試します。</div>
+        </div>
+
+        <div>
           <label class="field-label" for="proxyUrlInput">プロキシURL（任意・Vercel等のサーバー経由にする場合）</label>
           <input type="text" id="proxyUrlInput" placeholder="https://your-app.vercel.app/api/gemini" />
           <div class="hint-text">※設定するとAPIキーをブラウザから送らずプロキシ経由で通信します。</div>

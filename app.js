@@ -19,6 +19,7 @@
   const DEFAULT_SETTINGS = {
     apiKey: "",
     model: DEFAULT_MODEL,
+    fallbackModel: "gemini-3.1-flash-lite", // 混雑時の切替先（空欄なら切替しない）
     proxyUrl: "",
     webhookUrl: "",
     customRules: DEFAULT_RULES
@@ -199,6 +200,7 @@ ${extraRules || "（特になし）"}`;
     saveSettingsBtn: $("saveSettingsBtn"),
     apiKeyInput: $("apiKeyInput"),
     modelInput: $("modelInput"),
+    fallbackInput: $("fallbackInput"),
     proxyUrlInput: $("proxyUrlInput"),
     webhookInput: $("webhookInput"),
     customRulesInput: $("customRulesInput"),
@@ -241,9 +243,10 @@ ${extraRules || "（特になし）"}`;
     return contents;
   }
 
-  async function callGemini({ contents, systemInstruction = "", jsonMode = false }) {
+  // 1回分のリクエスト（再試行・切替は callGemini 側で行う）
+  async function requestGemini({ contents, systemInstruction = "", jsonMode = false, model: modelOverride = "" }) {
     const { apiKey, model, proxyUrl } = state.settings;
-    const targetModel = (model || DEFAULT_MODEL).trim();
+    const targetModel = (modelOverride || model || DEFAULT_MODEL).trim();
     const proxy = (proxyUrl || "").trim();
 
     if (!proxy && !(apiKey || "").trim()) {
@@ -307,6 +310,48 @@ ${extraRules || "（特になし）"}`;
     return text.trim();
   }
 
+  // 混雑(503)・利用上限(429)・タイムアウト・通信断は一時的なことが多いので、
+  // 間を空けて自動で再試行し、それでもダメならバックアップモデルに切り替える。
+  const RETRYABLE = new Set(["OVERLOADED", "RATE_LIMIT", "TIMEOUT", "NETWORK_ERROR"]);
+  const RETRY_DELAYS = [1500, 4000, 8000]; // ミリ秒
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function setBusyLabel(text) {
+    if (state.isLoading) el.sendBtn.textContent = text;
+  }
+
+  async function callWithRetry(opts, model, maxRetries) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await requestGemini({ ...opts, model });
+      } catch (err) {
+        const retryable = RETRYABLE.has(err.message);
+        if (!retryable || attempt >= maxRetries) throw err;
+        console.warn(`Gemini ${err.message}（${model}）→ 再試行 ${attempt + 1}/${maxRetries}`);
+        setBusyLabel(`混雑中…再試行 ${attempt + 1}/${maxRetries}`);
+        await sleep(RETRY_DELAYS[Math.min(attempt, RETRY_DELAYS.length - 1)]);
+      }
+    }
+  }
+
+  async function callGemini(opts) {
+    const primary = (state.settings.model || DEFAULT_MODEL).trim();
+    const fallback = (state.settings.fallbackModel || "").trim();
+    try {
+      return await callWithRetry(opts, primary, RETRY_DELAYS.length);
+    } catch (err) {
+      // 混雑系のエラーだけ、別モデルで1回やり直す
+      if (RETRYABLE.has(err.message) && fallback && fallback !== primary && !(state.settings.proxyUrl || "").trim()) {
+        console.warn(`${primary} が混雑中のため ${fallback} に切り替えます`);
+        setBusyLabel("別モデルに切替中…");
+        return await callWithRetry(opts, fallback, 1);
+      }
+      throw err;
+    } finally {
+      setBusyLabel("送信中…");
+    }
+  }
+
   function parseLooseJson(raw) {
     const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
     return JSON.parse(cleaned);
@@ -323,7 +368,7 @@ ${extraRules || "（特になし）"}`;
     } else if (msg === "RATE_LIMIT") {
       appendMessage("system", "少しアクセスが集中してるみたい（利用上限）。15〜30秒ほど待ってからもう一度送ってみて！");
     } else if (msg === "OVERLOADED") {
-      appendMessage("system", "AIのサーバーが混み合っています。少し待ってからもう一度試してね。");
+      appendMessage("system", "AI（Google側）が混み合っていて、自動で再試行しても繋がりませんでした。30秒ほど待ってからもう一度送ってね。");
     } else if (msg === "TIMEOUT") {
       appendMessage("system", "応答に時間がかかりすぎました。もう一度送ってみてね。");
     } else if (msg === "NETWORK_ERROR") {
@@ -971,6 +1016,7 @@ ${recentChat}
     el.userNameInput.value = state.currentUser;
     el.apiKeyInput.value = state.settings.apiKey || "";
     el.modelInput.value = state.settings.model || DEFAULT_MODEL;
+    el.fallbackInput.value = state.settings.fallbackModel ?? "";
     el.proxyUrlInput.value = state.settings.proxyUrl || "";
     el.webhookInput.value = state.settings.webhookUrl || "";
     el.customRulesInput.value = state.settings.customRules ?? DEFAULT_RULES;
@@ -1089,6 +1135,7 @@ ${recentChat}
       state.settings = {
         apiKey: el.apiKeyInput.value.trim(),
         model: el.modelInput.value.trim() || DEFAULT_MODEL,
+        fallbackModel: el.fallbackInput.value.trim(),
         proxyUrl: el.proxyUrlInput.value.trim(),
         webhookUrl: el.webhookInput.value.trim(),
         customRules: el.customRulesInput.value
